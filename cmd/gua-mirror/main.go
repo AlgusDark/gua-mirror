@@ -199,7 +199,9 @@ func touchHealthSentinel(log *slog.Logger) {
 //   - Parent present but the file itself not yet written. This is the
 //     legitimate first-boot state; the watcher attaches to the directory
 //     and waits for the first write. Logged at info as reassurance, not a
-//     problem.
+//     problem. If the file never appears, trigger.Run escalates to a
+//     warning once absence outlives a couple of safety polls -- this
+//     startup line is deliberately not the last word on it.
 //
 // We don't try to recover from the first case (poll-only mode is a strictly
 // worse degraded state that no one asked for); we just make the failure

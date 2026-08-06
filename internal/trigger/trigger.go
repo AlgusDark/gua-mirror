@@ -16,6 +16,12 @@
 // where the v6 GUA changes without a corresponding v4 file change (NAT66
 // pool reassignment on the VPN exit), and for cases where the watcher
 // itself has gone silent.
+//
+// Why the poll also reads the file: it is the only place that can
+// observe watcher health. Comparing what the poll reads against what
+// the watcher last reported distinguishes "nothing has changed" from
+// "changes are happening and the watcher is not telling us." See
+// watchHealth.
 package trigger
 
 import (
@@ -32,21 +38,13 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// consecutivePollWarnThreshold is the number of back-to-back safety polls
-// (with zero intervening content-change inotify events) we tolerate
-// before warning. In a healthy stack, the IP file is updated each time
-// the VPN reconnects -- roughly daily at most -- so several days of
-// polls in a row is suspicious. With the default 1h poll interval,
-// this is ~24 hours of silence.
-//
-// Combined with content-dedup, this counter has a sharper meaning than
-// the file-event-only counter would: a string of inotify events that
-// all carry unchanged content does NOT reset the counter, because
-// suppressed events are operationally equivalent to "watcher told us
-// nothing useful." A misconfigured stack where inotify watches the
-// wrong directory and a healthy stack where gluetun rewrites the file
-// with unchanged content for days are both caught.
-const consecutivePollWarnThreshold = 24
+// absentPollWarnThreshold is how many back-to-back safety polls may
+// observe a missing PUBLICIP_FILE before we warn. gluetun writes the
+// file within seconds of the tunnel coming up, so a single absent poll
+// can legitimately race a slow cold start; two in a row means a full
+// poll interval elapsed with no writer, which is a misconfiguration
+// rather than a race.
+const absentPollWarnThreshold = 2
 
 // maxPublicIPFileBytes is the most we will read from PUBLICIP_FILE on any
 // single inotify event. Real writers (gluetun) emit a single IP address
@@ -67,10 +65,9 @@ const maxPublicIPFileBytes = 1 << 10
 //
 // The safety poll is a fallback for cases where inotify is unreliable
 // (silent watcher death, unusual filesystems, or the VPN updating v6
-// state without rewriting the IPv4 publicip file). If poll ticks fire
-// without any intervening content-change events, we surface that at
-// WARN so a misconfigured stack does not silently rely on the slow
-// path forever.
+// state without rewriting the IPv4 publicip file). Each poll also reads
+// the file to check that the watcher is still trustworthy; see
+// watchHealth for what that can and cannot conclude.
 func Run(ctx context.Context, path string, safetyInterval time.Duration, out chan<- struct{}, log *slog.Logger) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -108,11 +105,7 @@ func Run(ctx context.Context, path string, safetyInterval time.Duration, out cha
 		log.Debug("seeded last-seen content", "bytes", len(seed))
 	}
 
-	// Track consecutive safety-poll triggers since the last
-	// content-change event. A non-zero count when the daemon is healthy
-	// means inotify is not observing useful events -- usually a missing
-	// volume mount or a wrong path.
-	consecutivePolls := 0
+	health := &watchHealth{}
 
 	emit := func(reason string) {
 		log.Debug("trigger fired", "reason", reason)
@@ -157,7 +150,6 @@ func Run(ctx context.Context, path string, safetyInterval time.Duration, out cha
 					log.Debug("file read failed; emitting anyway",
 						"path", path, "err", err)
 				}
-				consecutivePolls = 0
 				emit("inotify:" + ev.Op.String() + " (unreadable)")
 				continue
 			}
@@ -167,7 +159,7 @@ func Run(ctx context.Context, path string, safetyInterval time.Duration, out cha
 				continue
 			}
 			lastSeen = content
-			consecutivePolls = 0
+			health.observeWatcherChange(path, log)
 			emit("inotify:" + ev.Op.String())
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -175,15 +167,124 @@ func Run(ctx context.Context, path string, safetyInterval time.Duration, out cha
 			}
 			log.Warn("inotify error", "err", err)
 		case <-timer.C:
-			consecutivePolls++
-			if consecutivePolls == consecutivePollWarnThreshold {
-				log.Warn("safety poll has fired repeatedly with no content events; "+
-					"check that PUBLICIP_FILE is shared from the VPN container",
-					"path", path, "consecutive", consecutivePolls,
-					"interval", safetyInterval)
+			// The tick is unconditional: the poll exists precisely for
+			// the changes the watcher cannot see, so it must fire even
+			// when this file looks untouched. The read is only for
+			// diagnosis, and it doubles as a dedup update so a later
+			// event carrying content the poll already reconciled is
+			// correctly suppressed.
+			content, err := readTrimmed(path)
+			if health.observePoll(path, dir, content, err, lastSeen, safetyInterval, log) {
+				lastSeen = content
 			}
 			emit("safety-poll")
 		}
+	}
+}
+
+// watchHealth decides when the filesystem watcher deserves an operator's
+// attention, using the safety poll as its observation point.
+//
+// The counter this replaced warned after N consecutive polls with no
+// intervening content change, on the theory that a healthy stack sees
+// the IP file change every time the VPN reconnects. That theory is
+// wrong: gluetun rewrites PUBLICIP_FILE only when it refreshes the
+// public IP, so a tunnel that simply stays up produces no content
+// changes for as long as it stays up. There is no upper bound on that,
+// which means the old warning fired reliably on the healthiest possible
+// stack -- and content-dedup made it worse, because suppressed events
+// (gluetun rewriting the same IP) did not reset the counter either. A
+// signal that cannot separate "stable" from "broken" is not a signal.
+//
+// Two conditions can actually be diagnosed from a poll, and both are
+// true positives:
+//
+//   - The file is absent across consecutive polls. gluetun writes it
+//     within seconds of connecting, so persistent absence means no
+//     writer is producing this path: a missing volume mount, a wrong
+//     PUBLICIP_FILE, or gluetun's own PUBLICIP_FILE left unset.
+//
+//   - The poll reads content that differs from what the watcher last
+//     reported. The file changed and no filesystem event arrived, so
+//     the watcher is not seeing writes to this directory and the poll
+//     is the only thing keeping the alias current. This is the silent
+//     watcher death the poll exists to backstop, and it is the one
+//     condition that genuinely proves the fast path is broken.
+//
+// The second condition has one theoretical false positive: a write that
+// lands in the microseconds between the poll timer firing and its event
+// being handled is seen by the poll first. At production poll intervals
+// that window is vanishingly small, and it costs one warning followed
+// immediately by the recovery line when the event is processed, so it
+// is not worth serialising the two paths to close.
+//
+// Both warnings are edge-triggered -- emitted when the daemon enters
+// the bad state, with a matching recovery line when it leaves. A
+// persistent misconfiguration should be loud once, not once per
+// interval forever.
+type watchHealth struct {
+	absentPolls        int
+	missedChangeWarned bool
+}
+
+// observePoll records what one safety poll saw. content and readErr are
+// the result of reading path; lastSeen is the content the watcher last
+// reported. It reports whether the caller should adopt content as the
+// new lastSeen, which is true exactly when the poll observed a real
+// change the watcher missed.
+func (w *watchHealth) observePoll(path, dir string, content []byte, readErr error, lastSeen []byte, interval time.Duration, log *slog.Logger) bool {
+	switch {
+	case errors.Is(readErr, fs.ErrNotExist):
+		w.absentPolls++
+		if w.absentPolls == absentPollWarnThreshold {
+			log.Warn("PUBLICIP_FILE has been absent across consecutive safety polls; "+
+				"check that PUBLICIP_FILE is shared from the VPN container "+
+				"and that the VPN container is configured to write it",
+				"path", path, "consecutive", w.absentPolls, "interval", interval)
+		}
+		return false
+
+	case readErr != nil:
+		// Distinct from absence: the path exists but we cannot read it,
+		// which is usually a permissions or mount-mode problem rather
+		// than a missing writer. Not edge-triggered, because unlike the
+		// two states above this one is expected to be transient.
+		log.Warn("PUBLICIP_FILE unreadable on safety poll",
+			"path", path, "err", readErr)
+		return false
+	}
+
+	if w.absentPolls >= absentPollWarnThreshold {
+		log.Info("PUBLICIP_FILE is readable again", "path", path)
+	}
+	w.absentPolls = 0
+
+	if bytes.Equal(content, lastSeen) {
+		// The steady state on a stable tunnel. Deliberately silent.
+		log.Debug("safety poll observed unchanged content",
+			"path", path, "bytes", len(content))
+		return false
+	}
+
+	if !w.missedChangeWarned {
+		w.missedChangeWarned = true
+		log.Warn("PUBLICIP_FILE changed but no filesystem event arrived; "+
+			"the watcher is not seeing writes to this directory, so the "+
+			"safety poll is the only thing keeping the alias current",
+			"path", path, "dir", dir, "interval", interval)
+	}
+	return true
+}
+
+// observeWatcherChange records that the watcher delivered a real content
+// change, which is direct proof the fast path works and clears any
+// outstanding missed-change warning.
+func (w *watchHealth) observeWatcherChange(path string, log *slog.Logger) {
+	w.absentPolls = 0
+	if w.missedChangeWarned {
+		w.missedChangeWarned = false
+		log.Info("filesystem watcher delivered a content change; "+
+			"the fast path is working again", "path", path)
 	}
 }
 

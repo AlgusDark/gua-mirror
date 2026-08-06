@@ -151,6 +151,16 @@ actually works.
 - **Why is reannounce in scope?** Without it, qBittorrent keeps announcing
 the old GUA until its next scheduled reannounce (typically 30+ minutes),
 leaving your client off-grid on the new IP.
+- **Why doesn't a busy safety poll warn?** Because on a stable tunnel it
+is the expected state, not a fault. gluetun rewrites `PUBLICIP_FILE` only
+when it refreshes the public IP, so a session that simply stays up
+produces no content changes for as long as it lasts — days or weeks. The
+daemon warns about watcher health only on evidence that separates broken
+from stable: the file being absent across consecutive polls (nothing is
+writing it), or a poll reading content the watcher never reported (writes
+are happening and inotify is silent). Both warnings are edge-triggered,
+with a matching recovery line, so a persistent misconfiguration is loud
+once rather than once per interval.
 - **Why netlink, not `ip` exec?** The kernel is the source of truth for
 the alias state. Reading it via rtnetlink before each write lets the
 daemon adopt an existing matching alias on restart (a true no-op
