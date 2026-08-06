@@ -75,8 +75,22 @@ The periodic trigger that fires when no content change has arrived in
 VPN exit can reassign the **GUA** without rewriting `PUBLICIP_FILE`
 (which holds only IPv4), and because the watcher itself could fail
 silently. The poll exists for those two cases, not as a primary detection
-mechanism.
+mechanism. On a stable tunnel the poll legitimately does *all* the work
+for as long as the session lasts, so "the poll is doing the work" is not
+by itself a fault — see **watcher health**.
 _Avoid_: "watchdog" (suggests recovery actions; this is just a trigger).
+
+**Watcher health**:
+Whether the inotify watcher can still be trusted to report content
+changes. Observed from the **safety poll**, which reads `PUBLICIP_FILE`
+and compares it against what the watcher last reported. Only two
+outcomes are faults: the file is absent across consecutive polls (no
+writer produces it), or the poll reads content the watcher never
+reported (changes are happening and the watcher is silent). A run of
+polls with the file present and unchanged is *healthy* and must stay
+quiet.
+_Avoid_: "poll pressure", "stale watcher" (both imply the passage of
+time alone is evidence; it isn't).
 
 ## Relationships
 

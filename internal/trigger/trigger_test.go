@@ -3,6 +3,7 @@ package trigger
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -119,43 +120,47 @@ func TestReadTrimmedTrimsSurroundingWhitespace(t *testing.T) {
 	}
 }
 
-// TestRunWarnsAfterRepeatedPolls forces the safety-poll path enough
-// times to cross the warn threshold and asserts the warning lands in
-// the log. The threshold semantics are sharper after content-dedup
-// landed: suppressed (unchanged-content) inotify events do not reset
-// the counter, so this test naturally exercises both a fully-broken
-// inotify path (no events at all) and a healthy-but-misconfigured one
-// (events arriving but all suppressed).
-func TestRunWarnsAfterRepeatedPolls(t *testing.T) {
+// TestRunStaysQuietWhileTunnelIsStable is the regression test for the
+// false positive this warning logic replaced. A stable VPN session
+// leaves PUBLICIP_FILE untouched indefinitely, so the safety poll does
+// all the work by design. Many polls in a row with the file present and
+// unchanged is the healthiest state the daemon has, and it must produce
+// no warnings at all.
+func TestRunStaysQuietWhileTunnelIsStable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ip")
+	if err := os.WriteFile(path, []byte("45.87.213.83\n"), 0o644); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
 
 	var buf threadSafeBuffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ticks := make(chan struct{}, consecutivePollWarnThreshold+2)
+	const polls = 30
+	ticks := make(chan struct{}, polls+2)
 
-	// A very short poll interval lets us cross the threshold quickly
-	// without waiting real wall-clock time for production-sized
-	// intervals.
+	// A very short poll interval lets us rack up many polls quickly
+	// without waiting real wall-clock time for production intervals.
 	done := runAsync(t, ctx, path, 5*time.Millisecond, ticks, log)
 	defer done.Wait()
 	defer cancel()
 
-	for i := 0; i < consecutivePollWarnThreshold+1; i++ {
+	for i := 0; i < polls; i++ {
 		expectTick(t, ticks, "poll/startup tick")
 	}
 
-	if got := buf.String(); !strings.Contains(got, "safety poll has fired repeatedly") {
-		t.Errorf("expected repeated-poll warning in log, got: %s", got)
+	if got := buf.String(); strings.Contains(got, "level=WARN") {
+		t.Errorf("stable tunnel must not warn, got: %s", got)
 	}
 }
 
-// TestRunDoesNotWarnBeforeThreshold confirms a moderate number of polls
-// alone never crosses the warn boundary -- so a healthy daemon running
-// for several intervals without IP changes stays quiet.
-func TestRunDoesNotWarnBeforeThreshold(t *testing.T) {
+// TestRunWarnsWhenPublicIPFileStaysAbsent covers the misconfiguration
+// the old warning was reaching for but could not isolate: nothing is
+// writing PUBLICIP_FILE, because the volume is not shared or the path
+// is wrong. Persistent absence is unambiguous, so unlike "no content
+// changes" it is safe to warn on.
+func TestRunWarnsWhenPublicIPFileStaysAbsent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ip")
 
@@ -163,19 +168,121 @@ func TestRunDoesNotWarnBeforeThreshold(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ticks := make(chan struct{}, consecutivePollWarnThreshold*2)
+	ticks := make(chan struct{}, absentPollWarnThreshold+4)
 
 	done := runAsync(t, ctx, path, 5*time.Millisecond, ticks, log)
 	defer done.Wait()
 	defer cancel()
 
-	// One short of the threshold: startup + (threshold - 1) polls.
-	for i := 0; i < consecutivePollWarnThreshold; i++ {
+	// Startup tick plus enough polls to cross the absence threshold.
+	for i := 0; i < absentPollWarnThreshold+2; i++ {
 		expectTick(t, ticks, "poll/startup tick")
 	}
 
-	if got := buf.String(); strings.Contains(got, "safety poll has fired repeatedly") {
-		t.Errorf("did not expect warning before threshold, got: %s", got)
+	if got := buf.String(); !strings.Contains(got, "absent across consecutive safety polls") {
+		t.Errorf("expected absent-file warning, got: %s", got)
+	}
+}
+
+// TestWatchHealthWarnsOnceOnMissedChange pins the condition that really
+// does prove the watcher is broken: the poll reads content the watcher
+// never reported. We drive watchHealth directly rather than through
+// fsnotify because there is no portable way to make a real watcher miss
+// a write on demand -- and per the notes above, fsnotify's event
+// timing already varies by backend.
+//
+// It also pins the edge-triggering: a broken watcher stays broken, and
+// re-warning every poll would recreate the log spam this change set out
+// to remove.
+func TestWatchHealthWarnsOnceOnMissedChange(t *testing.T) {
+	var buf threadSafeBuffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &watchHealth{}
+
+	if adopt := w.observePoll("/gluetun/ip", "/gluetun", []byte("203.0.113.7"), nil,
+		[]byte("45.87.213.83"), time.Hour, log); !adopt {
+		t.Error("observePoll should adopt content the watcher missed")
+	}
+	first := strings.Count(buf.String(), "no filesystem event arrived")
+	if first != 1 {
+		t.Fatalf("missed-change warnings after first poll = %d, want 1", first)
+	}
+
+	// Still diverging, still broken: no second warning.
+	w.observePoll("/gluetun/ip", "/gluetun", []byte("198.51.100.9"), nil,
+		[]byte("203.0.113.7"), time.Hour, log)
+	if got := strings.Count(buf.String(), "no filesystem event arrived"); got != 1 {
+		t.Errorf("missed-change warnings = %d, want 1 (edge-triggered)", got)
+	}
+}
+
+// TestWatchHealthRecoversAfterWatcherDelivers confirms a real watcher
+// event clears the warned state, so a watcher that recovers reports it
+// and can warn again if it breaks a second time.
+func TestWatchHealthRecoversAfterWatcherDelivers(t *testing.T) {
+	var buf threadSafeBuffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &watchHealth{}
+
+	w.observePoll("/gluetun/ip", "/gluetun", []byte("203.0.113.7"), nil,
+		[]byte("45.87.213.83"), time.Hour, log)
+	w.observeWatcherChange("/gluetun/ip", log)
+
+	if got := buf.String(); !strings.Contains(got, "fast path is working again") {
+		t.Errorf("expected recovery log after watcher delivered, got: %s", got)
+	}
+	if w.missedChangeWarned {
+		t.Error("missedChangeWarned should be cleared by a watcher event")
+	}
+
+	w.observePoll("/gluetun/ip", "/gluetun", []byte("198.51.100.9"), nil,
+		[]byte("203.0.113.7"), time.Hour, log)
+	if got := strings.Count(buf.String(), "no filesystem event arrived"); got != 2 {
+		t.Errorf("missed-change warnings = %d, want 2 (re-armed after recovery)", got)
+	}
+}
+
+// TestWatchHealthStaysQuietOnUnchangedContent is the unit-level twin of
+// the stable-tunnel test: the overwhelmingly common poll outcome must
+// neither warn nor ask the caller to adopt anything.
+func TestWatchHealthStaysQuietOnUnchangedContent(t *testing.T) {
+	var buf threadSafeBuffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &watchHealth{}
+
+	same := []byte("45.87.213.83")
+	for i := 0; i < 50; i++ {
+		if adopt := w.observePoll("/gluetun/ip", "/gluetun", same, nil, same, time.Hour, log); adopt {
+			t.Fatal("unchanged content must not be adopted as a new lastSeen")
+		}
+	}
+	if got := buf.String(); strings.Contains(got, "level=WARN") {
+		t.Errorf("unchanged content must not warn, got: %s", got)
+	}
+}
+
+// TestWatchHealthReportsAbsenceRecovery covers the transition back out
+// of the absent state, so an operator who fixes the mount sees that the
+// earlier warning no longer applies.
+func TestWatchHealthReportsAbsenceRecovery(t *testing.T) {
+	var buf threadSafeBuffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &watchHealth{}
+
+	for i := 0; i < absentPollWarnThreshold; i++ {
+		w.observePoll("/gluetun/ip", "/gluetun", nil, fs.ErrNotExist, nil, time.Hour, log)
+	}
+	if got := strings.Count(buf.String(), "absent across consecutive safety polls"); got != 1 {
+		t.Fatalf("absence warnings = %d, want 1", got)
+	}
+
+	// gluetun starts writing: first readable poll is a real change.
+	w.observePoll("/gluetun/ip", "/gluetun", []byte("45.87.213.83"), nil, nil, time.Hour, log)
+	if got := buf.String(); !strings.Contains(got, "readable again") {
+		t.Errorf("expected absence-recovery log, got: %s", got)
+	}
+	if w.absentPolls != 0 {
+		t.Errorf("absentPolls = %d, want 0 after a readable poll", w.absentPolls)
 	}
 }
 
