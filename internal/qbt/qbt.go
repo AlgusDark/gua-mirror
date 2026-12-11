@@ -98,7 +98,11 @@ func (c *Client) ensureLoggedIn(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(out)) != "Ok." {
+	// qBittorrent up to 5.1 answers 200 with "Ok." (or "Fails."); 5.2 and
+	// later answer 204 with no body (or 401).
+	ok := resp.StatusCode == http.StatusNoContent ||
+		(resp.StatusCode == http.StatusOK && strings.TrimSpace(string(out)) == "Ok.")
+	if !ok {
 		return fmt.Errorf("login failed: HTTP %d body=%q",
 			resp.StatusCode, strings.TrimSpace(string(out)))
 	}
